@@ -81,6 +81,9 @@ relancer un 429** (voir la première règle).
   du bot, jamais à sa place. Ses valeurs partent **canoniques et sur la grille, sinon refusées** : le normaliseur de la
   signature ne touche pas ses clés. Il n'a pas de cloid, donc **aucune relance**. Voir
   [docs/trailing-stop.md](docs/trailing-stop.md), y compris ce qui n'en est pas mesuré.
+- **Une écriture renvoyée par le navigateur ne s'exécute pas deux fois** (`SendOnceInterceptor`, 2026-12-08) : Chromium
+  renvoie seul un `POST` dont la connexion coupe, et l'app joint donc un numéro à chaque envoi (`Idempotency-Key`). Ce
+  numéro est **facultatif et ne fait jamais refuser un ordre**, par décision : ne pas le rendre obligatoire.
 - **Ne jamais committer, tagger ou pousser sans demande explicite** : proposer un message
   de commit conventionnel, en anglais, et laisser l'utilisateur l'exécuter — comme dans les
   autres dépôts.

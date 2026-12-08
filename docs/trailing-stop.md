@@ -94,6 +94,9 @@ seule forme connue pour être acceptée :
 que rien ne distinguerait du premier. Une issue inconnue se lève avec la consigne de relire les ordres ouverts. La
 réponse brute est journalisée, succès compris, tant que cette famille est en cours de mesure.
 
+Le navigateur, lui, peut renvoyer de lui-même la requête de l'app (mesuré le 2026-12-08) : `SendOnceInterceptor` reconnaît
+ce second exemplaire, ici comme pour toute écriture, et ne l'exécute pas.
+
 ⚠️ Le bot traite tout 502 du gateway comme un état inconnu (`UnknownOrderStateError`), y compris un refus franc de
 l'exchange. C'est vrai de tous les `EXCHANGE_ERROR_*`, pas seulement de cette route ; sans effet tant que le moteur ne
 pose pas de trailing stop.
