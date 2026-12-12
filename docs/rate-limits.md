@@ -112,11 +112,16 @@ respecter :
 - **une lecture ratée n'abandonne pas un ordre posé** (depuis le 2026-12-12). Pendant ces 45 s, une coupure réseau se
   journalise et la lecture suivante se fait 7,5 s plus tard, au même rythme et sans dépasser la durée ; avant, la
   première levait, et l'ordre restait au carnet, ni suivi ni annulé. Au bout de l'attente, un ordre encore ouvert ou
-  jamais lu est annulé, puis relu une fois. Un 429 ne se relance pas : les lectures s'arrêtent, et l'annulation part
-  (plafond local) ou est refusée sans toucher le réseau (pause). Un ordre relu **ouvert sans annulation confirmée**
-  n'est plus rendu comme une réponse ordinaire, mais en 500 `UNKNOWN_ORDER_STATE` : le bot en aurait envoyé le reste en
-  IOC, l'ordre encore au carnet. Une annulation **confirmée** fait foi, même si la relecture dit encore `open` (retard
-  mesuré : `nest-trading-bot/docs/hyperliquid/live-check.md`, S8) ;
+  jamais lu est annulé, puis relu : trois lectures au plus, à 2 s d'écart, tant qu'il se lit encore `open`. Un 429 ne se
+  relance pas : les lectures s'arrêtent, et l'annulation part (plafond local) ou est refusée sans toucher le réseau
+  (pause) ;
+- **un ordre encore lu `open` après son annulation n'est jamais rendu** : 500 `UNKNOWN_ORDER_STATE`, annulation confirmée ou
+  non. Non confirmée, l'ordre est peut-être au carnet. Confirmée, il n'y est plus, mais la lecture est en retard, et sa
+  quantité remplie avec elle : le bot en renverrait le reste en IOC, trop grand. Les deux retards sont mesurés
+  (`nest-trading-bot/docs/hyperliquid/live-check.md`, S8 et S9) ;
+- **le minimum de 10 $ ne se juge ici que pour un ordre qui ouvre** (depuis le 2026-12-12). Sous 10 $, Hyperliquid accepte
+  l'ordre de réduction qui solde toute la position et refuse celui qui n'en ferme qu'un morceau. Ce gateway ne lit pas la
+  position : il envoie, et rend le refus éventuel sous le même code, `ORDER_MIN_VALUE` (409) ;
 - **les relances d'un ordre instantané sont bornées ici, pas chez le client** (depuis le
   2026-11-09, `INSTANT_ORDER_LIMITS`) : `maxRetries` de 1 à 6, `delayMs` de 1 à 15 s, entiers,
   sinon 400. Avant, `@IsNumber()` seul laissait demander un million de tentatives sans attente ;

@@ -281,6 +281,81 @@ describe('SmartOrderService', () => {
     });
 
     /**
+     * Le 2026-12-12, la sortie d'un long de 0,25 n'est remplie que de 0,15. Le reste, 0,1 (8,31 $), était refusé **ici** :
+     * Hyperliquid l'a accepté quatre minutes plus tard, par une route sans ce contrôle.
+     */
+    describe('the $10 minimum', () => {
+      const send = (reduceOnly: boolean) => {
+        (
+          publicInfoService.getPerpMarketsWithPrices as jest.Mock
+        ).mockResolvedValue([
+          { name: 'xyz:BRENTOIL', markPrice: '83.06', szDecimals: 2 },
+        ]);
+        return service.instantOrder({
+          assetName: 'xyz:BRENTOIL',
+          isBuy: false,
+          reduceOnly,
+          size: { type: 'base', sz: '0.1' },
+          tif: 'Ioc',
+        });
+      };
+
+      it('sends what closes a position, however little it is worth: the exchange decides', async () => {
+        placeOrderSpy.mockResolvedValue({
+          status: 'ok',
+          response: {
+            type: 'order',
+            data: { statuses: [{ filled: { oid: 1, totalSz: '0.1' } }] },
+          },
+        });
+        const filled = { status: 'filled' } as HLOrderStatusData;
+        waitOrderSpy.mockResolvedValue({
+          finalStatus: 'filled',
+          raw: filled,
+          timedOut: false,
+        });
+
+        await expect(send(true)).resolves.toEqual(filled);
+
+        expect(placeOrderSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            order: expect.objectContaining({
+              sz: '0.1',
+              reduceOnly: true,
+            }) as unknown,
+          }),
+        );
+      });
+
+      // Le texte mesuré le 2026-10-20, sur un morceau de position : le reduce-only ne l'exempte pas.
+      it('names the refusal of the exchange the same way, and does not place again', async () => {
+        placeOrderSpy.mockResolvedValue({
+          status: 'ok',
+          response: {
+            type: 'order',
+            data: {
+              statuses: [
+                { error: 'Order must have minimum value of $10. asset=1' },
+              ],
+            },
+          },
+        });
+
+        await expect(send(true)).rejects.toMatchObject({
+          response: { error: 'ORDER_MIN_VALUE' },
+        });
+        expect(placeOrderSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('still refuses an order that opens, without sending it', async () => {
+        await expect(send(false)).rejects.toMatchObject({
+          response: { error: 'ORDER_MIN_VALUE' },
+        });
+        expect(placeOrderSpy).not.toHaveBeenCalled();
+      });
+    });
+
+    /**
      * Un refus de l'action entière, et une réponse sans statut lisible : ni l'un ni l'autre ne se relance.
      *
      * Avant le 2026-11-09, le premier levait un `TypeError` (un 500, que le bot lit comme un ordre au sort inconnu et qui
@@ -535,16 +610,17 @@ describe('SmartOrderService', () => {
       });
     });
 
-    it('waits no longer and reads no more than when every read succeeds', async () => {
+    it('stays bounded when no read ever succeeds: the same wait, then three reads after the cancel', async () => {
       const start = now;
       getOrderStatusSpy.mockRejectedValue(networkCut());
       cancelOrderSpy.mockResolvedValue(canceled);
 
       await failureOf(enter());
 
-      expect(now - start).toBe(45_000);
-      // Six lectures pendant l'attente, une à sa fin, une après l'annulation.
-      expect(getOrderStatusSpy).toHaveBeenCalledTimes(8);
+      // 45 s de suivi, puis deux attentes de 2 s entre les trois relectures : loin des 180 s que le bot accorde.
+      expect(now - start).toBe(49_000);
+      // Six lectures pendant l'attente, une à sa fin, trois après l'annulation.
+      expect(getOrderStatusSpy).toHaveBeenCalledTimes(10);
     });
 
     it('keeps the last state it read when the final read fails: an open order is canceled', async () => {
@@ -608,11 +684,15 @@ describe('SmartOrderService', () => {
         await expect(enter()).resolves.toEqual(statusOf('filled', '0').order);
       });
 
-      // Mesuré le 2026-11-19 (S8) : juste après une annulation acceptée, `orderStatus` peut encore dire `open`.
-      it('returns the order when its cancel is confirmed, even if the status read still says open', async () => {
-        cancelOrderSpy.mockResolvedValue(canceled);
+      it('waits for a late status: filled meanwhile, the order is returned even if the cancel was refused', async () => {
+        cancelOrderSpy.mockImplementation(() => {
+          getOrderStatusSpy
+            .mockResolvedValueOnce(statusOf('open'))
+            .mockResolvedValue(statusOf('filled', '0'));
+          return Promise.resolve(cancelRefused);
+        });
 
-        await expect(enter()).resolves.toEqual(statusOf('open').order);
+        await expect(enter()).resolves.toEqual(statusOf('filled', '0').order);
       });
 
       // Rendu comme une réponse ordinaire, le bot enverrait le reste en IOC, l'ordre encore au carnet.
@@ -642,6 +722,90 @@ describe('SmartOrderService', () => {
           expect(placeOrderSpy).toHaveBeenCalledTimes(1);
         },
       );
+    });
+
+    /**
+     * L'annulation est confirmée, l'ordre n'est plus au carnet, mais `orderStatus` le dit encore `open` (S8, 2026-11-19).
+     * Sa quantité remplie est alors en retard elle aussi : le 2026-12-12, `sz` valait toujours 0,25 plusieurs secondes après
+     * une exécution de 0,15 (S9). Rendue telle quelle, une entrée de 0,25 serait suivie d'un IOC de 0,25 : 0,40 en position.
+     */
+    describe('a confirmed cancel whose status is read late', () => {
+      const cancelThenRead = (...answers: unknown[]) => {
+        getOrderStatusSpy.mockResolvedValue(statusOf('open'));
+        cancelOrderSpy.mockImplementation(() => {
+          getOrderStatusSpy.mockReset();
+          for (const answer of answers) {
+            if (answer instanceof Error)
+              getOrderStatusSpy.mockRejectedValueOnce(answer);
+            else getOrderStatusSpy.mockResolvedValueOnce(answer);
+          }
+          return Promise.resolve(canceled);
+        });
+      };
+
+      it('reads again until the order is over, and returns what was really filled', async () => {
+        cancelThenRead(
+          statusOf('open', '0.25'),
+          statusOf('open', '0.25'),
+          statusOf('canceled', '0.1'),
+        );
+
+        await expect(enter()).resolves.toEqual(
+          statusOf('canceled', '0.1').order,
+        );
+        expect(cancelOrderSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('reads once when the first read is already up to date', async () => {
+        cancelThenRead(statusOf('canceled', '0.1'));
+        const start = now;
+
+        await enter();
+
+        expect(getOrderStatusSpy).toHaveBeenCalledTimes(1);
+        expect(now - start).toBe(45_000);
+      });
+
+      it('reads again after a read that failed', async () => {
+        cancelThenRead(networkCut(), statusOf('canceled', '0.1'));
+
+        await expect(enter()).resolves.toEqual(
+          statusOf('canceled', '0.1').order,
+        );
+      });
+
+      it('says the state is unknown when it still reads as open, instead of returning a stale quantity', async () => {
+        cancelThenRead(
+          statusOf('open'),
+          statusOf('open'),
+          statusOf('open'),
+          statusOf('canceled', '0.1'),
+        );
+
+        const error = await failureOf(enter());
+
+        expect(error.getStatus()).toBe(500);
+        expect(error.getResponse()).toMatchObject({
+          error: 'UNKNOWN_ORDER_STATE',
+        });
+        expect(error.message).toContain('what it filled cannot be trusted');
+        expect(getOrderStatusSpy).toHaveBeenCalledTimes(3);
+      });
+
+      it('never reads again after a rate limit', async () => {
+        cancelThenRead(
+          statusOf('open'),
+          refused('LOCAL_RATE_BUDGET'),
+          statusOf('canceled', '0.1'),
+        );
+
+        const error = await failureOf(enter());
+
+        expect(getOrderStatusSpy).toHaveBeenCalledTimes(2);
+        expect(error.getResponse()).toMatchObject({
+          error: 'UNKNOWN_ORDER_STATE',
+        });
+      });
     });
   });
 

@@ -46,6 +46,12 @@ const isRateLimitRefusal = (error: unknown): boolean =>
   error instanceof HttpException &&
   error.getStatus() === Number(HttpStatus.TOO_MANY_REQUESTS);
 
+/**
+ * Les relectures d'un ordre après la demande de son annulation, tant qu'il se lit encore `open` : trois au plus, à 2 s.
+ * Sur les ordres ordinaires relevés (4 ALO annulés, 2026-10-18 et 2026-10-20), la première disait déjà `canceled`.
+ */
+const READS_AFTER_CANCEL = { max: 3, intervalMs: 2_000 } as const;
+
 /** Le message d'une erreur, et sa cause : `fetch failed` seul ne dit pas `ECONNRESET`. */
 const describeError = (error: unknown): string => {
   if (!(error instanceof Error)) return String(JSON.stringify(error));
@@ -223,8 +229,14 @@ export class SmartOrderService {
         sz = this.usdcToSize(quoteValue, price, market.szDecimals);
       }
 
+      // Le minimum d'un ordre qui OUVRE. Un ordre de réduction n'est pas jugé ici : sous 10 $, Hyperliquid accepte celui
+      // qui solde toute la position et refuse celui qui n'en ferme qu'un morceau, et ce service ne lit pas la position.
+      // L'exchange tranche donc, sous le même code `ORDER_MIN_VALUE` (`mapOrderErrorToCode`). Mesuré : ETH 2026-10-20, BTC
+      // 2026-11-12 (IOC et ALO), `xyz:BRENTOIL` 2026-12-12. Ce jour-là, ce contrôle refusait encore le reste d'une sortie
+      // remplie en partie (0,1, soit 8,31 $) : position restée ouverte quatre minutes, retournement perdu.
       // TODO: Check if the minimum value is the same for all assets on Hyperliquid Perps
       if (
+        !reduceOnly &&
         this.decimalUtils.lte(
           this.decimalUtils.multiply(sz, price, market.szDecimals),
           '10',
@@ -300,11 +312,14 @@ export class SmartOrderService {
   /**
    * Retire du carnet un ordre que l'attente n'a pas vu finir, et rend son état relu.
    *
-   * Depuis le 2026-12-12, une annulation dont la réponse se perd n'interrompt plus ce chemin : la relecture tranche. Et un
-   * ordre **relu ouvert sans annulation confirmée** n'est plus rendu comme une réponse ordinaire : le bot en aurait lu le
-   * reste à remplir et envoyé la tentative suivante, l'ordre encore au carnet — deux ordres pour une entrée. Une
-   * annulation **confirmée** fait foi, elle, même si la relecture dit encore `open` : ce retard est mesuré (S8, 2026-11-19,
-   * `nest-trading-bot/docs/hyperliquid/live-check.md`).
+   * Depuis le 2026-12-12, une annulation dont la réponse se perd n'interrompt plus ce chemin : la relecture tranche.
+   *
+   * **Un ordre encore lu `open` n'est jamais rendu**, annulation confirmée ou non : le bot en lirait le reste à remplir et
+   * l'enverrait en IOC. Sans annulation confirmée, l'ordre est peut-être au carnet. Avec, il n'y est plus, mais la lecture
+   * est **en retard**, et sa quantité remplie avec elle : une entrée remplie en partie repartirait de sa taille entière.
+   * Les deux retards sont mesurés (`nest-trading-bot/docs/hyperliquid/live-check.md`) : `open` juste après une annulation
+   * acceptée (S8, 2026-11-19), et 0 rempli au moins dix secondes après une exécution de 0,15 (S9, 2026-12-12). On relit
+   * donc (`READS_AFTER_CANCEL`), puis on répond `UNKNOWN_ORDER_STATE` plutôt que de deviner une quantité.
    *
    * Un refus de débit remonte tel quel (429) : plus aucun appel ne part, et l'ordre reste peut-être au carnet. C'est écrit
    * dans le journal, avec son `oid`.
@@ -357,38 +372,56 @@ export class SmartOrderService {
       );
     }
 
-    const lastStatus = await this.privateInfoService
-      .getOrderStatus(oid, isTestnet)
-      .catch((error: unknown) => {
+    const order = await this.readAfterCancel(oid, isTestnet);
+    if (order && order.status !== 'open') return order;
+
+    const cancel = `cancel ${cancelConfirmed ? 'confirmed' : 'not confirmed'}`;
+    const reason = !order
+      ? `it cannot be read after its cancel (${cancel})`
+      : cancelConfirmed
+        ? 'its cancel is confirmed, but it still reads as open: what it filled cannot be trusted'
+        : 'it is maybe still on the book, its cancel was not confirmed';
+    this.logger.error(`[CRITICAL] Order ${oid} state is UNKNOWN: ${reason}.`);
+    throw new HyperliquidGatewayException(
+      'UNKNOWN_ORDER_STATE',
+      `CRITICAL: Order ${oid} timed out and its state is unknown: ${reason}. Halting bot to prevent ghost positions.`,
+      HttpStatus.INTERNAL_SERVER_ERROR,
+    );
+  }
+
+  /**
+   * L'état d'un ordre dont l'annulation vient d'être demandée : le premier qui n'est plus `open`, sinon le dernier lu,
+   * `null` si aucune lecture n'a abouti. Borné (`READS_AFTER_CANCEL`), et un refus de débit arrête tout de suite.
+   */
+  private async readAfterCancel(
+    oid: HLOid,
+    isTestnet: boolean,
+  ): Promise<HLOrderStatusData | null> {
+    let last: HLOrderStatusData | null = null;
+
+    for (let read = 1; read <= READS_AFTER_CANCEL.max; read++) {
+      if (read > 1) await this.sleep(READS_AFTER_CANCEL.intervalMs);
+
+      let order: HLOrderStatusData | undefined;
+      try {
+        order = (await this.privateInfoService.getOrderStatus(oid, isTestnet))
+          ?.order;
+      } catch (error: unknown) {
         this.logger.warn(
           `Order ${oid} could not be read after its cancel: ${describeError(error)}`,
         );
-        return null;
-      });
+        if (isRateLimitRefusal(error)) return last;
+        continue;
+      }
 
-    if (!lastStatus?.order) {
-      this.logger.error(
-        `[CRITICAL] Order ${oid} state is UNKNOWN: it cannot be read after its cancel (cancel ${cancelConfirmed ? 'confirmed' : 'not confirmed'}).`,
+      this.logger.log(
+        `Order ${oid} after its cancel: ${order ? `${order.status} (left: ${order.order?.sz} / ${order.order?.origSz})` : 'unknown to the exchange'}`,
       );
-      throw new HyperliquidGatewayException(
-        'UNKNOWN_ORDER_STATE',
-        `CRITICAL: Order ${oid} timed out, cancel status unclear, and final fetch failed. Halting bot to prevent ghost positions.`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      if (order) last = order;
+      if (order && order.status !== 'open') return order;
     }
 
-    if (!cancelConfirmed && lastStatus.order.status === 'open') {
-      this.logger.error(
-        `[CRITICAL] Order ${oid} is STILL ON THE BOOK: its cancel was not confirmed.`,
-      );
-      throw new HyperliquidGatewayException(
-        'UNKNOWN_ORDER_STATE',
-        `CRITICAL: Order ${oid} is still on the book and its cancel was not confirmed. Halting bot to prevent ghost positions.`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
-    }
-
-    return lastStatus.order;
+    return last;
   }
 
   private usdcToSize(
