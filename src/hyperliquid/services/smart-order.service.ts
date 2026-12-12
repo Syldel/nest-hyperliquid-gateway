@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   HttpStatus,
   Injectable,
   Logger,
@@ -39,6 +40,20 @@ import { HyperliquidGatewayException } from '../exceptions/hyperliquid-gateway.e
 import { HyperliquidCollateralService } from './hyperliquid-collateral.service';
 import { PositionLevelOrder } from '../utils/position-level-order';
 import { INSTANT_ORDER_LIMITS } from '../dtos/instant-order.dtos';
+
+/** Un refus de débit, d'Hyperliquid ou du garde local : rien ne se relance (`docs/rate-limits.md`). */
+const isRateLimitRefusal = (error: unknown): boolean =>
+  error instanceof HttpException &&
+  error.getStatus() === Number(HttpStatus.TOO_MANY_REQUESTS);
+
+/** Le message d'une erreur, et sa cause : `fetch failed` seul ne dit pas `ECONNRESET`. */
+const describeError = (error: unknown): string => {
+  if (!(error instanceof Error)) return String(JSON.stringify(error));
+  const { cause } = error;
+  return cause instanceof Error
+    ? `${error.message} (${cause.message})`
+    : error.message;
+};
 
 /**
  * Un TP/SL « de position » ne porte ni taille ni choix de forme : de quoi dire où et dans quel sens. Voir
@@ -261,56 +276,12 @@ export class SmartOrderService {
             isTestnet,
           });
 
-        if (timedOut && finalStatus === 'open') {
-          const assetId = this.assetRegistry.getAssetId(assetName);
-          if (assetId === undefined) {
-            throw new HyperliquidGatewayException(
-              'REGISTRY_ASSET_NOT_FOUND',
-              `Cannot cancel order: asset ${assetName} was not found in the asset registry.`,
-              HttpStatus.INTERNAL_SERVER_ERROR,
-            );
-          }
+        // Ni exécuté ni annulé au bout de l'attente, ou jamais lu : l'ordre est peut-être encore au carnet.
+        if (raw === null || (timedOut && finalStatus === 'open')) {
+          return this.cancelUnfinishedOrder({ assetName, oid, isTestnet });
+        }
 
-          // ordre toujours ouvert → on cancel
-          const cancelResult = await this.tradeService.cancelOrder(
-            [{ asset: assetId, oid }],
-            isTestnet,
-          );
-
-          const cancelStatuses = cancelResult?.response?.data?.statuses ?? [];
-          const hasCancelSuccess = cancelStatuses.some((s) => s === 'success');
-          const cancelErrors = cancelStatuses
-            .filter((s) => typeof s === 'object' && 'error' in s)
-            .map((s) => s.error);
-
-          if (hasCancelSuccess) {
-            this.logger.log(`Order ${oid} canceled due to timeout`);
-          }
-          if (cancelErrors.length > 0) {
-            this.logger.warn(
-              `Order ${oid} cancel returned errors: ${cancelErrors.join(' | ')}`,
-            );
-          }
-
-          const lastStatus = await this.privateInfoService
-            .getOrderStatus(oid, isTestnet)
-            .catch(() => null);
-
-          if (!lastStatus?.order) {
-            this.logger.error(
-              `[CRITICAL] Order ${oid} state is UNKNOWN. Cancel did not return success and fetch failed.`,
-            );
-            throw new HyperliquidGatewayException(
-              'UNKNOWN_ORDER_STATE',
-              `CRITICAL: Order ${oid} timed out, cancel status unclear, and final fetch failed. Halting bot to prevent ghost positions.`,
-              HttpStatus.INTERNAL_SERVER_ERROR,
-            );
-          }
-
-          return lastStatus.order;
-        } else if (finalStatus === 'filled' || finalStatus === 'triggered') {
-          // this.logger.log(`Order ${oid} executed successfully`);
-        } else {
+        if (finalStatus !== 'filled' && finalStatus !== 'triggered') {
           this.logger.log(`Order ${oid} failed with status ${finalStatus}`);
         }
 
@@ -324,6 +295,100 @@ export class SmartOrderService {
       error: 'INSTANT_ORDER_FAILED',
       message: 'Instant order failed after max retries',
     });
+  }
+
+  /**
+   * Retire du carnet un ordre que l'attente n'a pas vu finir, et rend son état relu.
+   *
+   * Depuis le 2026-12-12, une annulation dont la réponse se perd n'interrompt plus ce chemin : la relecture tranche. Et un
+   * ordre **relu ouvert sans annulation confirmée** n'est plus rendu comme une réponse ordinaire : le bot en aurait lu le
+   * reste à remplir et envoyé la tentative suivante, l'ordre encore au carnet — deux ordres pour une entrée. Une
+   * annulation **confirmée** fait foi, elle, même si la relecture dit encore `open` : ce retard est mesuré (S8, 2026-11-19,
+   * `nest-trading-bot/docs/hyperliquid/live-check.md`).
+   *
+   * Un refus de débit remonte tel quel (429) : plus aucun appel ne part, et l'ordre reste peut-être au carnet. C'est écrit
+   * dans le journal, avec son `oid`.
+   */
+  private async cancelUnfinishedOrder(params: {
+    assetName: string;
+    oid: HLOid;
+    isTestnet: boolean;
+  }): Promise<HLOrderStatusData> {
+    const { assetName, oid, isTestnet } = params;
+
+    const assetId = this.assetRegistry.getAssetId(assetName);
+    if (assetId === undefined) {
+      throw new HyperliquidGatewayException(
+        'REGISTRY_ASSET_NOT_FOUND',
+        `Cannot cancel order: asset ${assetName} was not found in the asset registry.`,
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    let cancelConfirmed = false;
+    try {
+      const cancelResult = await this.tradeService.cancelOrder(
+        [{ asset: assetId, oid }],
+        isTestnet,
+      );
+
+      const cancelStatuses = cancelResult?.response?.data?.statuses ?? [];
+      cancelConfirmed = cancelStatuses.some((s) => s === 'success');
+      const cancelErrors = cancelStatuses
+        .filter((s) => typeof s === 'object' && 'error' in s)
+        .map((s) => s.error);
+
+      if (cancelConfirmed) {
+        this.logger.log(`Order ${oid} canceled due to timeout`);
+      } else {
+        this.logger.warn(
+          `Order ${oid} cancel not confirmed: ${cancelErrors.join(' | ') || JSON.stringify(cancelResult)}`,
+        );
+      }
+    } catch (error: unknown) {
+      if (isRateLimitRefusal(error)) {
+        this.logger.error(
+          `[CRITICAL] Order ${oid} may still be on the book: its cancel was refused by a rate limit, and nothing more is sent.`,
+        );
+        throw error;
+      }
+      this.logger.warn(
+        `Order ${oid} cancel got no clear answer: ${describeError(error)}`,
+      );
+    }
+
+    const lastStatus = await this.privateInfoService
+      .getOrderStatus(oid, isTestnet)
+      .catch((error: unknown) => {
+        this.logger.warn(
+          `Order ${oid} could not be read after its cancel: ${describeError(error)}`,
+        );
+        return null;
+      });
+
+    if (!lastStatus?.order) {
+      this.logger.error(
+        `[CRITICAL] Order ${oid} state is UNKNOWN: it cannot be read after its cancel (cancel ${cancelConfirmed ? 'confirmed' : 'not confirmed'}).`,
+      );
+      throw new HyperliquidGatewayException(
+        'UNKNOWN_ORDER_STATE',
+        `CRITICAL: Order ${oid} timed out, cancel status unclear, and final fetch failed. Halting bot to prevent ghost positions.`,
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    if (!cancelConfirmed && lastStatus.order.status === 'open') {
+      this.logger.error(
+        `[CRITICAL] Order ${oid} is STILL ON THE BOOK: its cancel was not confirmed.`,
+      );
+      throw new HyperliquidGatewayException(
+        'UNKNOWN_ORDER_STATE',
+        `CRITICAL: Order ${oid} is still on the book and its cancel was not confirmed. Halting bot to prevent ghost positions.`,
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    return lastStatus.order;
   }
 
   private usdcToSize(
@@ -509,6 +574,19 @@ export class SmartOrderService {
     );
   }
 
+  /**
+   * Suit un ordre posé jusqu'à ce qu'il finisse, `timeoutMs` au plus.
+   *
+   * **Une lecture ratée ne met pas fin au suivi** (depuis le 2026-12-12) : elle se journalise, et la suivante se fait un
+   * intervalle plus tard. Avant, une seule coupure réseau levait ici — l'ordre, posé, n'était alors **ni suivi ni annulé**,
+   * et restait au carnet. Freqtrade relit de même un ordre sans relancer son envoi (`Exchange.fetch_order`,
+   * `@retrier(retries=5)` ; `create_order` n'en a pas). Rien n'est ajouté au rythme des lectures ni à leur durée.
+   *
+   * **Un refus de débit arrête les lectures**, sans relance (`docs/rate-limits.md`) : l'appelant passe à l'annulation, que
+   * le plafond local laisse partir et qu'une pause globale refuse sans toucher le réseau.
+   *
+   * `raw` est le dernier état lu, `null` si aucune lecture n'a abouti : l'ordre est alors d'état inconnu, jamais « fini ».
+   */
   async waitForOrderFinalStatus(
     infoService: {
       getOrderStatus: (
@@ -519,7 +597,7 @@ export class SmartOrderService {
     options: WaitOrderStatusOptions,
   ): Promise<{
     finalStatus: string;
-    raw: HLOrderStatusData;
+    raw: HLOrderStatusData | null;
     timedOut: boolean;
     partialFilled: boolean;
     filledQuantity: number;
@@ -533,85 +611,76 @@ export class SmartOrderService {
     } = options;
 
     const start = Date.now();
+    let lastRead: HLOrderStatusData | null = null;
+    let rateLimited = false;
 
-    const parseOrder = (order: HLOrderStatusData) => {
-      const o = order;
-      const status = o?.status ?? 'unknownOid';
-      const orig = Number(o?.order?.origSz || 0);
-      const rem = Number(o?.order?.sz || 0);
-      const filled = orig - rem;
-      const partialFilled = filled > 0 && rem > 0;
-      return { o, status, orig, rem, filled, partialFilled };
+    const read = async (): Promise<HLOrderStatusData | null> => {
+      try {
+        const status = await infoService.getOrderStatus(oid, isTestnet);
+        if (!status?.order || status.status === 'unknownOid') return null;
+        lastRead = status.order;
+        return status.order;
+      } catch (error: unknown) {
+        rateLimited = isRateLimitRefusal(error);
+        this.logger.warn(
+          `Order ${oid} status could not be read: ${describeError(error)}. ` +
+            (rateLimited
+              ? 'Rate limited: no further read.'
+              : 'Read again later, or canceled once the wait is over.'),
+        );
+        return null;
+      }
     };
 
-    while (Date.now() - start < timeoutMs) {
-      const status = await infoService.getOrderStatus(oid, isTestnet);
-      if (!status || status.status === 'unknownOid') {
-        await this.sleep(pollIntervalMs);
-        continue;
+    const outcome = (order: HLOrderStatusData | null, timedOut: boolean) => {
+      const orig = Number(order?.order?.origSz || 0);
+      const rem = Number(order?.order?.sz || 0);
+      const filled = orig - rem;
+      return {
+        finalStatus: order?.status ?? 'unknownOid',
+        raw: order,
+        timedOut,
+        partialFilled: filled > 0 && rem > 0,
+        filledQuantity: filled,
+        remainingQuantity: rem,
+      };
+    };
+
+    while (!rateLimited && Date.now() - start < timeoutMs) {
+      const order = await read();
+
+      if (order) {
+        const result = outcome(order, false);
+        const s: string = order.status;
+        this.logger.log(
+          `Order ${oid} status: ${s} (filled: ${result.filledQuantity} / ${Number(order.order?.origSz || 0)})`,
+        );
+
+        if (s === 'filled' || s === 'triggered') {
+          return {
+            ...result,
+            partialFilled: false,
+            filledQuantity: Number(order.order?.origSz || 0),
+            remainingQuantity: 0,
+          };
+        }
+
+        if (
+          s.endsWith('Canceled') ||
+          s.endsWith('Rejected') ||
+          s === 'canceled' ||
+          s === 'rejected'
+        ) {
+          return result;
+        }
       }
 
-      const {
-        o,
-        status: s,
-        filled,
-        rem,
-        orig,
-        partialFilled,
-      } = parseOrder(status.order);
-
-      this.logger.log(
-        `Order ${oid} status: ${s} (filled: ${filled} / ${orig})`,
-      );
-
-      if (s === 'filled' || s === 'triggered') {
-        return {
-          finalStatus: s,
-          raw: o,
-          timedOut: false,
-          partialFilled: false,
-          filledQuantity: orig,
-          remainingQuantity: 0,
-        };
-      }
-
-      if (
-        s.endsWith('Canceled') ||
-        s.endsWith('Rejected') ||
-        s === 'canceled' ||
-        s === 'rejected'
-      ) {
-        return {
-          finalStatus: s,
-          raw: o,
-          timedOut: false,
-          partialFilled,
-          filledQuantity: filled,
-          remainingQuantity: rem,
-        };
-      }
-
-      // open = toujours en book
-      await this.sleep(pollIntervalMs);
+      // Ouvert, ou pas lu : on attend avant de relire. Un refus de débit sort tout de suite.
+      if (!rateLimited) await this.sleep(pollIntervalMs);
     }
 
-    const lastStatus = await infoService.getOrderStatus(oid, isTestnet);
-    const {
-      o,
-      status: s,
-      filled,
-      rem,
-      partialFilled,
-    } = parseOrder(lastStatus?.order);
-
-    return {
-      finalStatus: s,
-      raw: o,
-      timedOut: true,
-      partialFilled,
-      filledQuantity: filled,
-      remainingQuantity: rem,
-    };
+    if (!rateLimited) await read();
+    return outcome(lastRead, true);
   }
 
   sleep(ms: number) {

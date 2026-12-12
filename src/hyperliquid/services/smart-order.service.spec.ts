@@ -409,6 +409,242 @@ describe('SmartOrderService', () => {
     });
   });
 
+  /**
+   * Un ordre posé, puis une lecture de son état qui échoue (2026-12-12). Avant, l'erreur levait tout de suite : l'ordre
+   * restait au carnet, ni suivi ni annulé, et le bot n'en recevait qu'un 500.
+   *
+   * L'horloge est simulée, jamais la durée : `sleep` avance `Date.now` de ce qu'on lui demande, et les délais sont ceux du
+   * service (45 s, une lecture toutes les 7,5 s).
+   */
+  describe('an order whose status cannot always be read', () => {
+    const OID = 633251077921;
+    const networkCut = () =>
+      new TypeError('fetch failed', { cause: new Error('read ECONNRESET') });
+    const refused = (code: string) =>
+      new HyperliquidGatewayException(code, code, 429);
+    const statusOf = (status: string, sz = '0.25') => ({
+      status: 'order',
+      order: { status, order: { oid: OID, origSz: '0.25', sz } },
+    });
+    const canceled = {
+      status: 'ok',
+      response: { type: 'cancel', data: { statuses: ['success'] } },
+    };
+    const cancelRefused = {
+      status: 'ok',
+      response: {
+        type: 'cancel',
+        data: {
+          statuses: [
+            {
+              error: 'Order was never placed, already canceled, or filled.',
+            },
+          ],
+        },
+      },
+    };
+
+    let now: number;
+    let logged: string[];
+
+    beforeEach(() => {
+      now = 1_797_099_331_000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      jest.spyOn(service, 'sleep').mockImplementation((ms: number) => {
+        now += ms;
+        return Promise.resolve(undefined);
+      });
+      logged = [];
+      const record = (message: unknown) => logged.push(String(message));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(record);
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(record);
+
+      (
+        publicInfoService.getPerpMarketsWithPrices as jest.Mock
+      ).mockResolvedValue([
+        { name: 'xyz:BRENTOIL', markPrice: '83.05', szDecimals: 2 },
+      ]);
+      placeOrderSpy.mockResolvedValue({
+        status: 'ok',
+        response: {
+          type: 'order',
+          data: { statuses: [{ resting: { oid: OID } }] },
+        },
+      });
+      getAssetId.mockReturnValue(110_049);
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    const enter = () =>
+      service.instantOrder({
+        assetName: 'xyz:BRENTOIL',
+        isBuy: true,
+        size: { type: 'base', sz: '0.25' },
+        tif: 'Alo',
+      });
+
+    const failureOf = async (run: Promise<unknown>) => {
+      const error = await run.then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(HyperliquidGatewayException);
+      return error as HyperliquidGatewayException;
+    };
+
+    it('keeps following the order after a read that failed, and says which failure it was', async () => {
+      getOrderStatusSpy
+        .mockResolvedValueOnce(statusOf('open'))
+        .mockRejectedValueOnce(networkCut())
+        .mockResolvedValueOnce(statusOf('filled', '0'));
+
+      await expect(enter()).resolves.toEqual(statusOf('filled', '0').order);
+
+      expect(cancelOrderSpy).not.toHaveBeenCalled();
+      expect(placeOrderSpy).toHaveBeenCalledTimes(1);
+      expect(logged.join('\n')).toContain('fetch failed (read ECONNRESET)');
+    });
+
+    it('cancels an order it never managed to read, instead of leaving it on the book', async () => {
+      getOrderStatusSpy.mockRejectedValue(networkCut());
+      cancelOrderSpy.mockImplementation(() => {
+        getOrderStatusSpy.mockResolvedValue(statusOf('canceled'));
+        return Promise.resolve(canceled);
+      });
+
+      await expect(enter()).resolves.toEqual(statusOf('canceled').order);
+
+      expect(cancelOrderSpy).toHaveBeenCalledTimes(1);
+      expect(cancelOrderSpy).toHaveBeenCalledWith(
+        [{ asset: 110_049, oid: OID }],
+        false,
+      );
+    });
+
+    // `unknownOid` : l'exchange ne connaît pas (encore) l'ordre. Rendu tel quel jusqu'au 2026-12-12 : une réponse vide.
+    it('cancels an order the exchange never recognised', async () => {
+      getOrderStatusSpy.mockResolvedValue({ status: 'unknownOid' });
+      cancelOrderSpy.mockResolvedValue(cancelRefused);
+
+      const error = await failureOf(enter());
+
+      expect(cancelOrderSpy).toHaveBeenCalledTimes(1);
+      expect(error.getResponse()).toMatchObject({
+        error: 'UNKNOWN_ORDER_STATE',
+      });
+    });
+
+    it('waits no longer and reads no more than when every read succeeds', async () => {
+      const start = now;
+      getOrderStatusSpy.mockRejectedValue(networkCut());
+      cancelOrderSpy.mockResolvedValue(canceled);
+
+      await failureOf(enter());
+
+      expect(now - start).toBe(45_000);
+      // Six lectures pendant l'attente, une à sa fin, une après l'annulation.
+      expect(getOrderStatusSpy).toHaveBeenCalledTimes(8);
+    });
+
+    it('keeps the last state it read when the final read fails: an open order is canceled', async () => {
+      getOrderStatusSpy.mockImplementation(() =>
+        now - 1_797_099_331_000 < 45_000
+          ? Promise.resolve(statusOf('open', '0.1'))
+          : Promise.reject(networkCut()),
+      );
+      cancelOrderSpy.mockImplementation(() => {
+        getOrderStatusSpy.mockResolvedValue(statusOf('canceled', '0.1'));
+        return Promise.resolve(canceled);
+      });
+
+      await expect(enter()).resolves.toEqual(statusOf('canceled', '0.1').order);
+      expect(cancelOrderSpy).toHaveBeenCalledTimes(1);
+    });
+
+    describe('a rate limit while the order is followed', () => {
+      // Le plafond local ne freine que les lectures : l'annulation, elle, part.
+      it('stops reading on the local ceiling and cancels at once', async () => {
+        const start = now;
+        getOrderStatusSpy.mockRejectedValue(refused('LOCAL_RATE_BUDGET'));
+        cancelOrderSpy.mockResolvedValue(canceled);
+
+        const error = await failureOf(enter());
+
+        expect(now).toBe(start);
+        expect(cancelOrderSpy).toHaveBeenCalledTimes(1);
+        // Une lecture pendant l'attente, une après l'annulation : aucune relance.
+        expect(getOrderStatusSpy).toHaveBeenCalledTimes(2);
+        expect(error.getResponse()).toMatchObject({
+          error: 'UNKNOWN_ORDER_STATE',
+        });
+      });
+
+      it('answers a 429, and reads nothing more, when the pause refuses the cancel too', async () => {
+        getOrderStatusSpy.mockRejectedValue(
+          refused('HYPERLIQUID_RATE_LIMITED'),
+        );
+        cancelOrderSpy.mockRejectedValue(refused('HYPERLIQUID_RATE_LIMITED'));
+
+        const error = await failureOf(enter());
+
+        expect(error.getStatus()).toBe(429);
+        expect(getOrderStatusSpy).toHaveBeenCalledTimes(1);
+        expect(logged.join('\n')).toContain(
+          `Order ${OID} may still be on the book`,
+        );
+      });
+    });
+
+    describe('a cancel that is not confirmed', () => {
+      beforeEach(() => getOrderStatusSpy.mockResolvedValue(statusOf('open')));
+
+      it('reads the order again when the answer of the cancel is lost: filled meanwhile, it is returned', async () => {
+        cancelOrderSpy.mockImplementation(() => {
+          getOrderStatusSpy.mockResolvedValue(statusOf('filled', '0'));
+          return Promise.reject(networkCut());
+        });
+
+        await expect(enter()).resolves.toEqual(statusOf('filled', '0').order);
+      });
+
+      // Mesuré le 2026-11-19 (S8) : juste après une annulation acceptée, `orderStatus` peut encore dire `open`.
+      it('returns the order when its cancel is confirmed, even if the status read still says open', async () => {
+        cancelOrderSpy.mockResolvedValue(canceled);
+
+        await expect(enter()).resolves.toEqual(statusOf('open').order);
+      });
+
+      // Rendu comme une réponse ordinaire, le bot enverrait le reste en IOC, l'ordre encore au carnet.
+      it.each([
+        ['refused', () => cancelOrderSpy.mockResolvedValue(cancelRefused)],
+        [
+          'refused as a whole',
+          () =>
+            cancelOrderSpy.mockResolvedValue({
+              status: 'err',
+              response: 'User or API Wallet 0x0 does not exist.',
+            }),
+        ],
+        ['lost', () => cancelOrderSpy.mockRejectedValue(networkCut())],
+      ])(
+        'never returns an order still open when its cancel is %s',
+        async (_label, arrange) => {
+          arrange();
+
+          const error = await failureOf(enter());
+
+          expect(error.getStatus()).toBe(500);
+          expect(error.getResponse()).toMatchObject({
+            error: 'UNKNOWN_ORDER_STATE',
+          });
+          expect(error.message).toContain('still on the book');
+          expect(placeOrderSpy).toHaveBeenCalledTimes(1);
+        },
+      );
+    });
+  });
+
   describe('resolveQuoteFromPercent', () => {
     it('should compute quote amount from percent', async () => {
       getCollateralBalance.mockResolvedValue({
