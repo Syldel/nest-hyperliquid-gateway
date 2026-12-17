@@ -638,6 +638,73 @@ describe('SmartOrderService', () => {
       expect(cancelOrderSpy).toHaveBeenCalledTimes(1);
     });
 
+    // Le 2026-12-15, une sortie en ALO est restée au carnet pendant que le prix baissait : le journal disait
+    // `limitPx 82.46` et `canceled due to timeout`, sans dire d'où venait ce prix ni combien de temps l'ordre avait attendu.
+    describe('what the log says about the order', () => {
+      let lines: string[];
+
+      beforeEach(() => {
+        lines = [];
+        jest
+          .spyOn(Logger.prototype, 'log')
+          .mockImplementation((message: unknown) => {
+            lines.push(String(message));
+          });
+      });
+
+      const placed = () => lines.find((l) => l.startsWith('Place order:'));
+
+      it('names where the limit price of a maker order comes from', async () => {
+        getOrderStatusSpy.mockResolvedValue(statusOf('filled', '0'));
+
+        await enter();
+
+        expect(placed()).toMatch(
+          /"tif":"Alo"\}\}\} \(limitPx: one tick below the mark 83\.05, to rest as maker\)$/,
+        );
+      });
+
+      it('says that the limit of a taker order is the worst price it accepts', async () => {
+        getOrderStatusSpy.mockResolvedValue(statusOf('filled', '0'));
+
+        await service.instantOrder({
+          assetName: 'xyz:BRENTOIL',
+          isBuy: false,
+          size: { type: 'base', sz: '0.25' },
+          tif: 'Ioc',
+        });
+
+        expect(placed()).toMatch(
+          /\(limitPx: the mark 83\.05 - 0\.2%, the worst price accepted\)$/,
+        );
+      });
+
+      it('says how long the order stayed open before its cancel', async () => {
+        getOrderStatusSpy.mockResolvedValue(statusOf('open'));
+        cancelOrderSpy.mockImplementation(() => {
+          getOrderStatusSpy.mockResolvedValue(statusOf('canceled'));
+          return Promise.resolve(canceled);
+        });
+
+        await enter();
+
+        // Six lectures toutes les 7,5 s, puis la dernière à 45 s : l'horloge simulée n'avance que par `sleep`.
+        expect(lines).toContain(`Order ${OID} canceled: still open after 45 s`);
+      });
+
+      it('says when the order was never read before its cancel', async () => {
+        getOrderStatusSpy.mockRejectedValue(networkCut());
+        cancelOrderSpy.mockImplementation(() => {
+          getOrderStatusSpy.mockResolvedValue(statusOf('canceled'));
+          return Promise.resolve(canceled);
+        });
+
+        await enter();
+
+        expect(lines).toContain(`Order ${OID} canceled: never read in 45 s`);
+      });
+    });
+
     describe('a rate limit while the order is followed', () => {
       // Le plafond local ne freine que les lectures : l'annulation, elle, part.
       it('stops reading on the local ceiling and cancels at once', async () => {

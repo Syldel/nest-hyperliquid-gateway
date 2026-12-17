@@ -128,12 +128,16 @@ export class SmartOrderService {
     private readonly collateralService: HyperliquidCollateralService,
   ) {}
 
+  /**
+   * Le prix limite d'un ordre au marché, et **d'où il vient**, pour le journal : `limitPx 82.46` seul ne disait pas que
+   * c'était le mark plus un tick, posé pour rester maker pendant que le prix baissait (sortie du 2026-12-15).
+   */
   private prepareOrderPrice(
     market: HLPerpMarketExtended,
     isBuy: boolean,
     tif: HLTif,
     params: { slippageTolerance?: number } = {},
-  ): DecimalString {
+  ): { price: DecimalString; source: string } {
     if (!market.markPrice) {
       throw new HyperliquidGatewayException(
         'INVALID_MARKET_DATA',
@@ -149,10 +153,12 @@ export class SmartOrderService {
     );
 
     let price: DecimalString;
+    let source: string;
 
     if (tif === 'Alo') {
       // MODE PASSIF : On s'écarte du marché pour s'assurer d'être Maker
       price = isBuy ? below : above;
+      source = `one tick ${isBuy ? 'below' : 'above'} the mark ${markPrice}, to rest as maker`;
     } else if (tif === 'Ioc') {
       // MODE AGRESSIF (Protection Slippage) : On accepte de payer un peu plus cher
       // pour mordre dans le carnet (Taker) tout en fixant une limite stricte.
@@ -173,11 +179,14 @@ export class SmartOrderService {
         market.szDecimals,
         isPerp ? 'perp' : 'spot',
       );
+      // Une borne, pas le prix obtenu : un IOC s'exécute au meilleur du carnet, jusqu'à elle.
+      source = `the mark ${markPrice} ${isBuy ? '+' : '-'} ${slippagePercent * 100}%, the worst price accepted`;
     } else {
       price = market.markPrice;
+      source = `the mark ${markPrice}`;
     }
 
-    return price;
+    return { price, source };
   }
 
   async instantOrder(params: InstantOrderParams): Promise<HLOrderStatusData> {
@@ -213,7 +222,11 @@ export class SmartOrderService {
         );
       }
 
-      const price = this.prepareOrderPrice(market, isBuy, tif);
+      const { price, source: priceSource } = this.prepareOrderPrice(
+        market,
+        isBuy,
+        tif,
+      );
 
       let sz: DecimalString;
       if (size.type === 'base') {
@@ -258,7 +271,9 @@ export class SmartOrderService {
           limit: { tif },
         },
       };
-      this.logger.log(`Place order: ${JSON.stringify(oParams)}`);
+      this.logger.log(
+        `Place order: ${JSON.stringify(oParams)} (limitPx: ${priceSource})`,
+      );
       const order = await this.tradeService.placeOrder({
         order: oParams,
         isTestnet,
@@ -282,6 +297,7 @@ export class SmartOrderService {
           );
         }
 
+        const followedFrom = Date.now();
         const { finalStatus, raw, timedOut } =
           await this.waitForOrderFinalStatus(this.privateInfoService, {
             oid,
@@ -290,7 +306,17 @@ export class SmartOrderService {
 
         // Ni exécuté ni annulé au bout de l'attente, ou jamais lu : l'ordre est peut-être encore au carnet.
         if (raw === null || (timedOut && finalStatus === 'open')) {
-          return this.cancelUnfinishedOrder({ assetName, oid, isTestnet });
+          // La durée mesurée, pas celle prévue : l'attente finit par une dernière lecture, au-delà de ses 45 s.
+          const waited = `${Math.round((Date.now() - followedFrom) / 1000)} s`;
+          return this.cancelUnfinishedOrder({
+            assetName,
+            oid,
+            isTestnet,
+            why:
+              raw === null
+                ? `never read in ${waited}`
+                : `still open after ${waited}`,
+          });
         }
 
         if (finalStatus !== 'filled' && finalStatus !== 'triggered') {
@@ -328,8 +354,10 @@ export class SmartOrderService {
     assetName: string;
     oid: HLOid;
     isTestnet: boolean;
+    /** Pourquoi on l'annule, avec la durée du suivi : `still open after 48 s`. */
+    why: string;
   }): Promise<HLOrderStatusData> {
-    const { assetName, oid, isTestnet } = params;
+    const { assetName, oid, isTestnet, why } = params;
 
     const assetId = this.assetRegistry.getAssetId(assetName);
     if (assetId === undefined) {
@@ -354,10 +382,10 @@ export class SmartOrderService {
         .map((s) => s.error);
 
       if (cancelConfirmed) {
-        this.logger.log(`Order ${oid} canceled due to timeout`);
+        this.logger.log(`Order ${oid} canceled: ${why}`);
       } else {
         this.logger.warn(
-          `Order ${oid} cancel not confirmed: ${cancelErrors.join(' | ') || JSON.stringify(cancelResult)}`,
+          `Order ${oid} (${why}) cancel not confirmed: ${cancelErrors.join(' | ') || JSON.stringify(cancelResult)}`,
         );
       }
     } catch (error: unknown) {
