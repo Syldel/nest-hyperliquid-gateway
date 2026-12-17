@@ -103,6 +103,10 @@ relancer un 429** (voir la première règle).
   signale des fichiers que `git diff` montre identiques, c'est le cache de stat de
   l'index : `git add --renormalize .` le remet d'aplomb, sans rien committer.
 - Commentaires en français, identifiants en anglais.
+- **Une ligne de journal qui aide à comprendre est bienvenue**, ici comme dans le bot. Ce qu'elle doit porter
+  (paire, `oid`, valeurs et ce à quoi elles se comparent, issue d'une action) est dans `nest-trading-bot/CLAUDE.md`,
+  « Un journal qui se lit seul ». Le 2026-12-15, seul le journal de ce gateway a permis de reconstituer une sortie
+  que le bot taisait.
 - Les règles eslint du dépôt s'appliquent aussi aux specs (`no-unsafe-*`) : typer les
   doubles plutôt que de passer par `any` (`as never` pour un argument sans intérêt).
 
